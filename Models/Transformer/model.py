@@ -1,4 +1,3 @@
-# my_transformer.py
 import math
 import torch
 from torch import nn
@@ -66,7 +65,7 @@ class MultiHeadAttention(nn.Module):
         4. 拼回 (B, L_q, d_model) 并线性映射
     """
 
-    def __init__(self, d_model, num_heads, dropout=0.1):
+    def __init__(self, d_model, num_heads, dropout=0.1, use_rope: bool = False, rope_max_len: int = 2048):
         super().__init__()
         assert d_model % num_heads == 0, "d_model 必须能被 num_heads 整除"
 
@@ -85,6 +84,14 @@ class MultiHeadAttention(nn.Module):
 
         self.attention = ScaledDotProductAttention()
         self.dropout = nn.Dropout(dropout)
+        
+        # === RoPE 相关 ===
+        self.use_rope = use_rope
+        if use_rope:
+            # 对单个 head 维度 d_k 做旋转
+            self.rotary = RotaryEmbedding(dim=self.d_k, max_len=rope_max_len)
+        else:
+            self.rotary = None
 
     def _split_heads(self, x):
         """
@@ -125,6 +132,14 @@ class MultiHeadAttention(nn.Module):
         Q = self._split_heads(Q)  # (B,h,L_q,d_k)
         K = self._split_heads(K)  # (B,h,L_k,d_k)
         V = self._split_heads(V)  # (B,h,L_k,d_v)
+        
+        # === 在这里应用 RoPE 到 Q / K ===
+        if self.rotary is not None:
+            # 分别根据 L_q / L_k 生成对应长度的位置 cos/sin
+            cos_q, sin_q = self.rotary.get_sin_cos(L_q, device=Q.device)   # (1,1,L_q,d_k)
+            cos_k, sin_k = self.rotary.get_sin_cos(L_k, device=K.device)   # (1,1,L_k,d_k)
+            Q = self.rotary.apply_rotary(Q, cos_q, sin_q)  # (B,h,L_q,d_k)
+            K = self.rotary.apply_rotary(K, cos_k, sin_k)  # (B,h,L_k,d_k)
 
         if mask is not None:
             # mask: (B,1,L_q,L_k) -> (B,h,L_q,L_k)
@@ -179,6 +194,73 @@ class PositionalEncoding(nn.Module):
         x = x + self.pe[:, :L, :]
         return self.dropout(x)
 
+class RotaryEmbedding(nn.Module):
+    """
+    Rotary Positional Embedding (RoPE) 简化实现：
+
+      假设要对 Q, K 的最后一维 d_head 施加旋转，
+      位置 pos = 0..L-1，对偶数/奇数维成对使用 (cos, sin) 旋转。
+
+    常用在多头注意力中：
+      Q_rot = rope.apply_rotary(Q, cos, sin)
+      K_rot = rope.apply_rotary(K, cos, sin)
+    """
+
+    def __init__(self, dim, base=10000.0, max_len=2048):
+        """
+        dim:  每个 head 的维度 d_head（必须为偶数）
+        base: 频率基数，和 sinusoidal PE 类似
+        """
+        super().__init__()
+        assert dim % 2 == 0, "RoPE dim 必须是偶数"
+
+        self.dim = dim
+        self.base = base
+        self.max_len = max_len
+
+        # 预计算频率: (dim/2,)
+        inv_freq = 1.0 / (base ** (torch.arange(0, dim, 2).float() / dim))
+        self.register_buffer("inv_freq", inv_freq)  # (dim/2,)
+
+    def get_sin_cos(self, seq_len, device=None):
+        """
+        返回:
+          cos: (1, 1, L, dim)
+          sin: (1, 1, L, dim)
+        """
+        if device is None:
+            device = self.inv_freq.device
+        positions = torch.arange(seq_len, device=device).float()  # (L,)
+        freqs = torch.einsum("l,d->ld", positions, self.inv_freq)  # (L, dim/2)
+
+        cos = torch.zeros(seq_len, self.dim, device=device)
+        sin = torch.zeros(seq_len, self.dim, device=device)
+        cos[:, 0::2] = torch.cos(freqs)
+        cos[:, 1::2] = torch.cos(freqs)
+        sin[:, 0::2] = torch.sin(freqs)
+        sin[:, 1::2] = torch.sin(freqs)
+
+        cos = cos.unsqueeze(0).unsqueeze(0)  # (1,1,L,dim)
+        sin = sin.unsqueeze(0).unsqueeze(0)  # (1,1,L,dim)
+        return cos, sin
+
+    def rotate_half(self, x):
+        """
+        x: (..., dim)
+        把最后一维拆成 (even, odd)，做 2D 旋转: (x1, x2) -> (-x2, x1)
+        """
+        x1 = x[..., 0::2]
+        x2 = x[..., 1::2]
+        x_rot = torch.stack([-x2, x1], dim=-1)  # (...,dim/2,2)
+        return x_rot.reshape(x.shape)
+
+    def apply_rotary(self, x, cos, sin):
+        """
+        x:   (B, n_heads, L, dim)
+        cos: (1, 1, L, dim)
+        sin: (1, 1, L, dim)
+        """
+        return x * cos + self.rotate_half(x) * sin
 
 # ============================================================
 # 4. Position-wise Feed-Forward Network
@@ -222,6 +304,9 @@ class TransformerEncoderBlock(nn.Module):
     def __init__(self, d_model, num_heads, d_ff, dropout=0.1):
         super().__init__()
         self.self_attn = MultiHeadAttention(d_model, num_heads, dropout)
+        # self.self_attn = MultiHeadAttention(
+        #     d_model, num_heads, dropout, use_rope=True
+        # )
         self.ffn = PositionwiseFeedForward(d_model, d_ff, dropout)
 
         self.norm1 = nn.LayerNorm(d_model)
@@ -328,6 +413,12 @@ class TransformerDecoderBlock(nn.Module):
         super().__init__()
         self.self_attn = MultiHeadAttention(d_model, num_heads, dropout)
         self.cross_attn = MultiHeadAttention(d_model, num_heads, dropout)
+        # self.self_attn = MultiHeadAttention(
+        #     d_model, num_heads, dropout, use_rope=True
+        # )
+        # self.cross_attn = MultiHeadAttention(
+        #     d_model, num_heads, dropout, use_rope=False
+        # )
         self.ffn = PositionwiseFeedForward(d_model, d_ff, dropout)
 
         self.norm1 = nn.LayerNorm(d_model)  # for self-attn
@@ -579,3 +670,25 @@ class TransformerSeq2Seq(nn.Module):
         )                                                              # (B,L_tgt,d_model)
         logits = self.output_proj(dec_out)                             # (B,L_tgt,V_tgt)
         return logits
+    
+    
+def cross_entropy_logits(logits, targets):
+    """
+    logits: (B, C) 或 (B,T,C) / (T,B,C)
+    targets: 同时间维的 int64 标签
+    只做最后一维 softmax + CE。
+    """
+    if logits.dim() == 2:
+        # (B,C)
+        log_probs = logits - logits.logsumexp(dim=-1, keepdim=True)
+        loss = -log_probs[torch.arange(logits.size(0)), targets].mean()
+        return loss
+    else:
+        # 展平时间维
+        # e.g. (B,T,C) & (B,T)
+        num_classes = logits.size(-1)
+        logits_flat = logits.reshape(-1, num_classes)
+        targets_flat = targets.reshape(-1)
+        log_probs = logits_flat - logits_flat.logsumexp(dim=-1, keepdim=True)
+        loss = -log_probs[torch.arange(logits_flat.size(0)), targets_flat].mean()
+        return loss
